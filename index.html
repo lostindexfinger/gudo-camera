@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="theme-color" content="#000000">
+<meta name="robots" content="noindex,nofollow">
+<title>구도 카메라</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;background:#000;color:#fff;font:17px/1.45 -apple-system,"Apple SD Gothic Neo",sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none;touch-action:manipulation}
+#app{height:100dvh;display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+#stage{flex:1;min-width:0;min-height:0;position:relative}
+#frame{position:absolute;overflow:hidden}
+video{width:100%;height:100%;display:block;object-fit:cover}
+.mirror{transform:scaleX(-1)}
+#lay{position:absolute;left:50%;top:50%;pointer-events:none}
+#lay svg{position:absolute;inset:0;width:100%;height:100%;--c:#ff9a3c}
+.ok #lay svg{--c:#3ddc68}
+.goal{stroke:var(--c);stroke-width:2;fill:none;transition:stroke .2s}
+.now{stroke:#6fd3ff;stroke-width:2.5;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.ray{stroke:#6fd3ff;stroke-width:2;stroke-dasharray:3 7;stroke-linecap:round;fill:none}
+.path{stroke:#fff;stroke-width:2.5;stroke-dasharray:1 7;stroke-linecap:round;fill:none}
+.dot{fill:#6fd3ff}
+.ok .now{stroke:#3ddc68}.ok .dot{fill:#3ddc68}
+#tip{position:absolute;left:12px;right:12px;bottom:12px;margin:0 auto;max-width:360px;padding:10px 16px;border-radius:16px;background:rgba(0,0,0,.66);text-align:center}
+#say{display:block;font-size:20px;font-weight:700}
+#why{display:block;font-size:15px;color:#ddd}
+#why:empty{display:none}
+.ok #say{color:#3ddc68}
+#bar{flex:none;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;justify-items:center;padding:18px 12px}
+button{font:inherit;color:#fff;background:none;border:0;min-width:64px;min-height:48px;padding:0 14px;border-radius:24px}
+button:focus-visible{outline:3px solid #6cb8ff;outline-offset:3px}
+#shot{grid-column:2;width:76px;height:76px;min-width:0;padding:0;border-radius:50%;background:#fff;border:5px solid #000;box-shadow:0 0 0 3px #fff}
+#shot:active{background:#bbb}
+.ok #shot{box-shadow:0 0 0 5px #3ddc68}
+.cover{position:fixed;inset:0;z-index:2;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;padding:24px;padding-bottom:calc(24px + env(safe-area-inset-bottom));text-align:center}
+.main{background:#fff;color:#000;font-weight:600;padding:0 36px}
+#msg{margin:0;white-space:pre-line}#msg:empty{display:none}
+#pic{flex:1;min-height:0;max-width:100%;object-fit:contain}
+#review div{display:flex;gap:16px}
+@media(orientation:landscape){#app{flex-direction:row}#bar{grid-template:1fr auto 1fr/auto;padding:12px 18px}#shot{grid-column:1;grid-row:2}}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage"><div id="frame">
+    <video id="v" playsinline muted autoplay></video>
+    <div id="lay"><svg id="art" aria-hidden="true"></svg><div id="tip" role="status"><span id="say"></span><span id="why"></span></div></div>
+  </div></div>
+  <div id="bar">
+    <button id="shot" aria-label="촬영"></button>
+    <button id="flip">전환</button>
+  </div>
+</div>
+<div id="start" class="cover"><p id="msg"></p><button id="go" class="main">시작</button></div>
+<div id="review" class="cover" hidden><img id="pic" alt="찍은 사진"><div><button id="again">다시</button><button id="save" class="main">저장</button></div></div>
+<script type="module">
+import {readPixels,readPerson,guessPerson,Composer} from './compose.js';
+
+const $=id=>document.getElementById(id), v=$('v');
+const LIB='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0', MODEL='https://storage.googleapis.com/mediapipe-models/';
+const composer=new Composer();
+let facing='environment',stream=null,busy=false,blob=null,url='',tilt=null,pitch=null;
+let finder=null,poser=null,loading=null,failed=false,chosen=null;
+
+/* ── 카메라 ── */
+async function camera(){
+  if(busy) return; busy=true;
+  try{
+    stream?.getTracks().forEach(t=>t.stop());
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:facing,width:{ideal:4032},height:{ideal:3024}}});
+    v.srcObject=stream; v.classList.toggle('mirror',facing==='user');
+    await v.play(); fit(); composer.reset(); chosen=null; $('start').hidden=true;
+  }catch(e){
+    $('msg').textContent=!navigator.mediaDevices?'Safari에서 링크를 열어 주세요.':e.name==='NotAllowedError'?'카메라 사용을 허용해 주세요.':'카메라를 열 수 없습니다.\n다시 눌러 주세요.';
+    $('start').hidden=false;
+  }finally{busy=false}
+}
+
+// 화면 틀을 실제 영상 비율에 맞춰, 보이는 그대로 찍히게 한다
+let W=0,H=0;
+function fit(){
+  const s=$('stage'),r=(v.videoWidth/v.videoHeight)||3/4;
+  W=Math.min(s.clientWidth,s.clientHeight*r); H=W/r;
+  Object.assign($('frame').style,{width:W+'px',height:H+'px',left:(s.clientWidth-W)/2+'px',top:(s.clientHeight-H)/2+'px'});
+}
+
+/* ── 기울기 ── */
+const iOS=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+function motion(e){
+  const a=e.accelerationIncludingGravity; if(!a||a.x==null) return;
+  const s=iOS?-1:1,x=a.x*s,y=a.y*s,z=a.z*s,flat=Math.hypot(x,y);
+  const p=Math.atan2(z,flat)*180/Math.PI*(facing==='user'?-1:1); pitch=pitch==null?p:pitch+(p-pitch)*.2;
+  if(flat<4){ tilt=null; return; }
+  const now=Math.atan2(x,y)*180/Math.PI;
+  tilt=tilt==null?now:tilt+(((now-tilt+540)%360)-180)*.2;
+}
+const roll=()=>tilt==null?null:tilt-Math.round(tilt/90)*90;
+// 화면 회전 잠금 상태에서 가로로 들어도 바로 선 화면으로 본다
+let lastTurn=0;
+function turn(){
+  if(tilt==null) return lastTurn;
+  if(Math.abs(roll())>35) return lastTurn;
+  const r=((((screen.orientation?.angle??window.orientation??0)-Math.round(tilt/90)*90)%360)+360)%360;
+  return lastTurn=r===180?0:r;
+}
+function upright(c,scale,r){
+  const w=Math.round(v.videoWidth*scale),h=Math.round(v.videoHeight*scale),side=r===90||r===270;
+  c.width=side?h:w; c.height=side?w:h;
+  const x=c.getContext('2d',{willReadFrequently:true}); x.translate(c.width/2,c.height/2); x.rotate(r*Math.PI/180); x.drawImage(v,-w/2,-h/2,w,h); x.setTransform(1,0,0,1,0,0);
+  return x;
+}
+
+/* ── 인식 모델 (폰 안에서만 실행) ── */
+function load(){
+  return loading??=(async()=>{
+    const {FilesetResolver,ObjectDetector,PoseLandmarker}=await import(LIB+'/vision_bundle.mjs');
+    const files=await FilesetResolver.forVisionTasks(LIB+'/wasm');
+    const base=modelAssetPath=>({modelAssetPath:MODEL+modelAssetPath,delegate:'CPU'});
+    [finder,poser]=await Promise.all([
+      ObjectDetector.createFromOptions(files,{baseOptions:base('object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite'),scoreThreshold:.2,maxResults:12,runningMode:'IMAGE'}),
+      PoseLandmarker.createFromOptions(files,{baseOptions:base('pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task'),numPoses:4,runningMode:'IMAGE'})
+    ]);
+    failed=false;
+  })().catch(e=>{ console.error(e); loading=null; failed=true; });
+}
+
+const big=document.createElement('canvas'),small=document.createElement('canvas');
+const inside=(p,b)=>p.x>=b.x0&&p.x<=b.x1&&p.y>=b.y0&&p.y<=b.y1, mid=b=>({x:(b.x0+b.x1)/2,y:(b.y0+b.y1)/2});
+
+function look(){
+  const r=turn(),long=Math.max(v.videoWidth,v.videoHeight);
+  upright(big,Math.min(1,512/long),r);
+  let objects=[],people=[];
+  if(finder){
+    const w=big.width,h=big.height;
+    objects=finder.detect(big).detections.map(d=>({name:d.categories[0].categoryName,score:d.categories[0].score,
+      box:{x0:d.boundingBox.originX/w,y0:d.boundingBox.originY/h,x1:(d.boundingBox.originX+d.boundingBox.width)/w,y1:(d.boundingBox.originY+d.boundingBox.height)/h}}));
+    const bodies=objects.filter(o=>o.name==='person'&&o.score>.25),used=new Set();
+    people=poser.detect(big).landmarks.map(lm=>{
+      const c={x:(lm[11].x+lm[12].x)/2,y:(lm[11].y+lm[12].y)/2},n=lm[0];
+      const b=bodies.filter(o=>!used.has(o)&&(inside(c,o.box)||inside(n,o.box))).sort((a,z)=>Math.abs(mid(a.box).x-n.x)-Math.abs(mid(z.box).x-n.x))[0];
+      if(b) used.add(b); else if(!(Math.min(n.visibility??0,lm[2].visibility??0,lm[5].visibility??0)>.9&&inside(n,{x0:0,y0:0,x1:1,y1:1}))) return null;
+      const p=readPerson(lm,b?.box,w/h);
+      return b||p.head>.14?p:null; // 몸 없이 얼굴만 인정하는 것은 아주 가까운 얼굴뿐
+    }).filter(Boolean);
+    for(const o of bodies) if(!used.has(o)&&!people.some(p=>inside(mid(o.box),p.box)&&inside(p.eye,o.box))) people.push(guessPerson(o.box));
+  }
+  // 손으로 고른 주인공을 따라간다
+  if(chosen){
+    const all=[...people,...objects.filter(o=>o.name!=='person'&&o.score>.4)].map(o=>({o,d:Math.hypot(mid(o.box).x-chosen.x,mid(o.box).y-chosen.y)})).sort((a,b)=>a.d-b.d)[0];
+    if(all&&all.d<.25){ chosen={...mid(all.o.box),miss:0}; people=people.filter(p=>p===all.o); objects=objects.filter(o=>o===all.o); }
+    else if(++chosen.miss>6) chosen=null;
+  }
+  const x=upright(small,150/Math.min(v.videoWidth,v.videoHeight),r);
+  const px=readPixels(x.getImageData(0,0,small.width,small.height),[...people,...objects.filter(o=>o.score>.4&&o.name!=='dining table')].map(o=>o.box));
+  return {r,people,objects,res:composer.judge({people,objects,px,roll:roll(),pitch,front:facing==='user',chosen:!!chosen})};
+}
+
+/* ── 그리기 ── */
+function draw({r,res}){
+  const side=r===90||r===270,w=side?H:W,h=side?W:H,front=facing==='user';
+  Object.assign($('lay').style,{width:w+'px',height:h+'px',transform:`translate(-50%,-50%) rotate(${-r}deg)`});
+  const X=x=>((front?1-x:x)*w).toFixed(1),Y=y=>(y*h).toFixed(1),L=(c,a,b)=>`<path class="${c}" d="M${X(a.x)} ${Y(a.y)}L${X(b.x)} ${Y(b.y)}"/>`;
+  let s='';
+  for(const g of res.guides) s+=g.v!=null?L('goal',{x:g.v,y:0},{x:g.v,y:1}):L('goal',{x:0,y:g.h},{x:1,y:g.h});
+  for(const e of res.rays?.rays??[]) s+=L('ray',res.rays,e);
+  if(res.level){ const d=res.level.slope*.5*w/h; s+=L('now',{x:0,y:res.level.y-d},{x:1,y:res.level.y+d}); }
+  if(res.box){
+    const b=res.box,x0=Math.min(X(b.x0),X(b.x1)),x1=Math.max(X(b.x0),X(b.x1)),y0=+Y(b.y0),y1=+Y(b.y1),k=Math.min(22,(x1-x0)/3,(y1-y0)/3);
+    s+=`<path class="now" d="M${x0} ${y0+k}V${y0}H${x0+k}M${x1-k} ${y0}H${x1}V${y0+k}M${x1} ${y1-k}V${y1}H${x1-k}M${x0+k} ${y1}H${x0}V${y1-k}"/>`;
+  }
+  if(res.to){ if(!res.ready) s+=L('path',res.from,res.to); s+=`<circle class="goal" cx="${X(res.to.x)}" cy="${Y(res.to.y)}" r="15"/><circle class="dot" cx="${X(res.from.x)}" cy="${Y(res.from.y)}" r="6"/>`; }
+  $('art').setAttribute('viewBox',`0 0 ${w} ${h}`); $('art').innerHTML=s;
+  document.body.classList.toggle('ok',res.ready);
+  const say=res.say,why=failed?'인터넷이 없어 인물은 알아보지 못해요':finder?res.why:'인물 인식을 준비하고 있어요';
+  if($('say').textContent!==say) $('say').textContent=say;
+  if($('why').textContent!==why) $('why').textContent=why;
+}
+
+function tick(){
+  let wait=120;
+  if(v.videoWidth&&!document.hidden&&!blob&&!busy&&$('start').hidden){
+    const t=performance.now();
+    try{ draw(look()); }catch(e){ console.error(e); }
+    wait=Math.max(120,(performance.now()-t)*.8); // 느린 폰에서도 버튼이 바로 눌리게 쉬어 간다
+  }
+  setTimeout(tick,wait);
+}
+
+/* ── 촬영과 저장 ── */
+function shoot(){
+  if(!v.videoWidth||busy||blob) return;
+  const c=document.createElement('canvas'); upright(c,1,turn()); busy=true;
+  c.toBlob(b=>{ busy=false; if(!b) return; blob=b; url=URL.createObjectURL(b); $('pic').src=url; $('review').hidden=false; },'image/jpeg',.95);
+}
+function closeReview(){ $('review').hidden=true; URL.revokeObjectURL(url); blob=null; if(!stream?.active) camera(); }
+async function save(){
+  const d=new Date(),p=n=>String(n).padStart(2,'0');
+  const name=`gudo_${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.jpg`;
+  const f=new File([blob],name,{type:'image/jpeg'});
+  if(navigator.canShare?.({files:[f]})){
+    try{ await navigator.share({files:[f]}); }catch{ return; }  // 취소하면 사진을 그대로 둔다
+  }else{ const a=document.createElement('a'); a.href=url; a.download=name; a.click(); await new Promise(r=>setTimeout(r,800)); }
+  closeReview();
+}
+
+$('go').onclick=async()=>{
+  try{ await globalThis.DeviceMotionEvent?.requestPermission?.(); }catch{}
+  removeEventListener('devicemotion',motion); addEventListener('devicemotion',motion);
+  load(); camera();
+};
+// 화면을 누르면 그 자리의 인물·사물을 주인공으로 삼는다. 빈 곳을 누르면 풀린다
+$('frame').onclick=e=>{
+  const b=$('frame').getBoundingClientRect(),r=turn(); let x=(e.clientX-b.left)/b.width,y=(e.clientY-b.top)/b.height;
+  if(r===90) [x,y]=[1-y,x]; else if(r===270) [x,y]=[y,1-x];
+  if(facing==='user') x=1-x;
+  chosen=null; let hit=null; try{ const s=look(); hit=[...s.people,...s.objects.filter(o=>o.score>.4&&o.name!=='person'&&o.name!=='dining table')].filter(o=>inside({x,y},o.box)).sort((a,z)=>(a.box.x1-a.box.x0)*(a.box.y1-a.box.y0)-(z.box.x1-z.box.x0)*(z.box.y1-z.box.y0))[0]; }catch{}
+  composer.reset(); if(hit) chosen={...mid(hit.box),miss:0};
+};
+$('flip').onclick=()=>{ if(busy) return; facing=facing==='user'?'environment':'user'; camera(); };
+$('shot').onclick=shoot; $('again').onclick=closeReview; $('save').onclick=save;
+v.addEventListener('resize',fit); addEventListener('resize',fit);
+addEventListener('online',()=>{ if(failed) load(); });
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&$('start').hidden&&!blob) stream?.active&&stream.getVideoTracks()[0].readyState==='live'?v.play().catch(()=>{}):camera(); });
+fit(); tick();
+</script>
+</body>
+</html>
