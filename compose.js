@@ -225,7 +225,7 @@ const FOOD = [...FLAT, ...TALL, 'banana', 'apple', 'orange', 'broccoli', 'carrot
 const ANIMAL = ['cat', 'dog', 'bird', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe'];
 const DULL = ['chair', 'dining table', 'bench', 'tv', 'laptop', 'keyboard', 'mouse', 'remote', 'fork', 'knife', 'spoon', 'refrigerator', 'oven', 'sink', 'microwave', 'bed', 'couch', 'toilet', 'person'];
 
-const SOFT = ['neck', 'pole', 'high', 'back', 'angle', 'eye', 'stand'];
+const SOFT = ['lens', 'neck', 'pole', 'high', 'back', 'angle', 'eye', 'stand'];
 
 const cx = b => (b.x0 + b.x1) / 2, cy = b => (b.y0 + b.y1) / 2;
 const union = bs => ({ x0: Math.min(...bs.map(b => b.x0)), x1: Math.max(...bs.map(b => b.x1)), y0: Math.min(...bs.map(b => b.y0)), y1: Math.max(...bs.map(b => b.y1)) });
@@ -241,23 +241,31 @@ export class Composer {
     return this.aim = b;
   }
 
-  /* s: { people, objects, px, roll, pitch, front, was } — pitch는 아래를 볼수록 +, 정면 0 */
+  /* s: { people, objects, px, roll, pitch, front, chosen, mode, zoom, zoomMax }
+     pitch는 아래를 볼수록 +, 정면 0. mode는 손으로 고른 종류: auto·person·land·thing */
   judge(s) {
-    const people = s.people ?? [], onTable = (s.objects ?? []).some(o => o.name === 'dining table' && o.score > .4);
+    const mode = s.chosen ? 'auto' : s.mode ?? 'auto'; // 화면을 눌러 고른 주인공이 탭보다 먼저다
+    const people = mode === 'land' || mode === 'thing' ? [] : s.people ?? [], onTable = (s.objects ?? []).some(o => o.name === 'dining table' && o.score > .4);
     const objects = (s.objects ?? []).filter(o => o.score > (onTable && FOOD.includes(o.name) ? .2 : .4));
     const big = Math.max(0, ...people.map(p => p.box.y1 - p.box.y0));
-    const crowd = !s.chosen && (big < .25 && s.px.vp || big < .16 && s.px.horizon?.sky); // 풍경 속 작은 행인은 주인공이 아니다
+    const crowd = mode === 'auto' && !s.chosen && (big < .25 && s.px.vp || big < .16 && s.px.horizon?.sky); // 풍경 속 작은 행인은 주인공이 아니다
     const main = crowd ? [] : people.filter(p => p.box.y1 - p.box.y0 > big * .55);
     const food = objects.filter(o => FOOD.includes(o.name)), animal = objects.filter(o => ANIMAL.includes(o.name));
     const table = (food.length || (onTable && s.pitch > 20)) && (big < .35 || !people.length);
     const thing = objects.filter(o => !DULL.includes(o.name) && !FOOD.includes(o.name)).sort((a, b) => area(b.box) - area(a.box))[0];
-    const { px } = s, sky = px.horizon?.sky ? px.horizon : null;
+    const plain = objects.filter(o => DULL.includes(o.name) && o.name !== 'person' && o.name !== 'dining table').sort((a, b) => area(b.box) - area(a.box))[0];
+    const { px } = s, sky = px.horizon && (px.horizon.sky || mode === 'land') ? px.horizon : null;
 
-    const kind = main.length > 1 ? 'group' : main.length ? 'person' : table ? 'food' : animal.length ? 'animal'
-      : thing && area(thing.box) > (px.vp ? .25 : .04) ? 'thing' : sky ? 'land' : px.vp ? 'lines' : px.salient ? 'spot' : 'none';
+    const kind = main.length > 1 ? 'group' : main.length ? 'person' : mode === 'person' ? 'none'
+      : mode === 'land' ? (sky ? 'land' : px.vp ? 'lines' : px.salient ? 'spot' : 'none')
+      : mode === 'thing' ? (table ? 'food' : animal.length ? 'animal' : thing || plain ? 'thing' : px.salient ? 'spot' : 'none')
+      : table ? 'food' : animal.length ? 'animal'
+      : thing && area(thing.box) > (px.vp ? .25 : .04) ? 'thing' : sky ? 'land' : px.vp ? 'lines' : plain && area(plain.box) > .08 ? 'thing' : px.salient ? 'spot' : 'none';
     if (kind !== this.kind) { this.aim = null; this.high = null; this.kind = kind; this.told = {}; }
 
-    const r = { kind, guides: [], todo: [], why: '', ...this[kind]({ ...s, main, food, animal, thing, sky }) };
+    const r = { kind, guides: [], todo: [], why: '', ...this[kind]({ ...s, mode, main, food, animal, thing: thing ?? plain, sky }) };
+
+    if (s.zoom < s.zoomMax && kind !== 'food') for (const x of r.todo) if (x[0] === 'near') x[1] = '다가가거나 확대하세요';
 
     // 모든 장면에 앞서는 것: 빛과 수평
     const first = [];
@@ -269,7 +277,8 @@ export class Composer {
     const next = [...first, ...r.todo].find(t => !SOFT.includes(t[0]) || (this.told[t[0]] ?? 0) < 14);
     if (next && SOFT.includes(next[0])) this.told[next[0]] = (this.told[next[0]] ?? 0) + 1;
     const [key, say, why] = next ?? ['ok', r.none ? r.say : '지금 찍으세요', r.why];
-    return this.settle({ ...r, key, say, why, ready: key === 'ok' && !r.none });
+    const out = this.settle({ ...r, key, say, why, ready: key === 'ok' && !r.none });
+    return { ...out, seen: this.shown.r.kind };
   }
 
   // 같은 판단이 두 번 이어질 때만 문장을 바꿔 깜빡임을 막는다
@@ -291,7 +300,7 @@ export class Composer {
     return [['move', `폰을 ${dy > 0 ? '위' : '아래'}로 ${far}향하세요`, why]];
   }
 
-  person({ main, px, sky, pitch, front }) {
+  person({ main, px, sky, pitch, front, zoom, zoomMax }) {
     const p = main[0], { box: b, eye, head, facing } = p, H = b.y1 - b.y0, todo = [];
     const full = p.ankle.y < .985 && b.y1 < .985, close = head > .3;
     const scenic = full && H < .5;
@@ -315,6 +324,8 @@ export class Composer {
       if (Math.abs(p.knee.y - 1) < tol) todo.push(['joint', '폰을 조금 위로 향하세요', '무릎에서 잘려요. 허벅지까지만 담으세요']);
       else if (Math.abs(p.ankle.y - 1) < tol * 1.3) todo.push(['joint', '한 걸음 뒤로 가세요', '발목에서 잘려요. 발끝까지 담으세요']);
     }
+    if (!front && zoom < .9 && !scenic) todo.push(['lens', '1배로 바꾸세요', '넓은 렌즈는 얼굴과 몸을 늘려요']);
+    else if (!front && zoom < 1.5 && zoomMax >= 2 && head > .16 && !full) todo.push(['lens', '2배로 확대하고 뒤로 물러나세요', '얼굴이 자연스럽고 배경이 정리돼요']);
     const vertical = Math.abs(to.y - at.y) > Math.abs(to.x - at.x);
     if (!todo.length) todo.push(...this.move(at, to, vertical ? (scenic ? '발밑의 땅이 보이면 안정돼요' : full ? '발밑은 좁게, 머리 위는 넉넉하게 두세요' : eyeWhy) : why, front));
     if (px.horizon && !close && px.horizon.y > b.y0 + head * .25 && px.horizon.y < p.sh.y + head * .1)
@@ -410,7 +421,11 @@ export class Composer {
     const s = px.salient, r = this.subject({ x0: s.x - s.r, x1: s.x + s.r, y0: s.y - s.r, y1: s.y + s.r }, '주인공');
     r.todo = r.todo.filter(t => t[0] === 'move'); return r;
   }
-  none() { return { none: true, say: '주인공을 하나 정해 담아 보세요', why: '무엇을 보여 줄지 정하면 구도가 잡혀요', guides: [{ v: T1 }, { v: T2 }, { h: T1 }, { h: T2 }] }; }
+  none({ mode }) {
+    const [say, why] = { person: ['사람을 화면에 담으세요', '얼굴이 보이면 자리를 잡아 드려요'], land: ['지평선이나 길이 보이게 담으세요', '기준선이 있으면 풍경이 안정돼요'], thing: ['찍을 사물을 화면에 담으세요', '못 알아보면 사물을 눌러 주세요'] }[mode]
+      ?? ['주인공을 하나 정해 담아 보세요', '무엇을 보여 줄지 정하면 구도가 잡혀요'];
+    return { none: true, say, why, guides: [{ v: T1 }, { v: T2 }, { h: T1 }, { h: T2 }] };
+  }
 }
 
 const area = b => (b.x1 - b.x0) * (b.y1 - b.y0);

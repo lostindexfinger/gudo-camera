@@ -14,7 +14,7 @@
 html,body{margin:0;height:100%;background:#000;color:#fff;font:17px/1.45 -apple-system,"Apple SD Gothic Neo",sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 #app{height:100dvh;display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
 #stage{flex:1;min-width:0;min-height:0;position:relative}
-#frame{position:absolute;overflow:hidden}
+#frame{position:absolute;overflow:hidden;touch-action:none}
 video{width:100%;height:100%;display:block;object-fit:cover}
 .mirror{transform:scaleX(-1)}
 #lay{position:absolute;left:50%;top:50%;pointer-events:none}
@@ -26,12 +26,17 @@ video{width:100%;height:100%;display:block;object-fit:cover}
 .path{stroke:#fff;stroke-width:2.5;stroke-dasharray:1 7;stroke-linecap:round;fill:none}
 .dot{fill:#6fd3ff}
 .ok .now{stroke:#3ddc68}.ok .dot{fill:#3ddc68}
-#tip{position:absolute;left:12px;right:12px;bottom:12px;margin:0 auto;max-width:360px;padding:10px 16px;border-radius:16px;background:rgba(0,0,0,.66);text-align:center}
+#tip{position:absolute;left:12px;right:12px;top:12px;margin:0 auto;max-width:360px;padding:10px 16px;border-radius:16px;background:rgba(0,0,0,.66);text-align:center}
 #say{display:block;font-size:20px;font-weight:700}
 #why{display:block;font-size:15px;color:#ddd}
 #why:empty{display:none}
 .ok #say{color:#3ddc68}
-#bar{flex:none;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;justify-items:center;padding:18px 12px}
+#zoom{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);display:flex;gap:2px;padding:2px;border-radius:26px;background:rgba(0,0,0,.5)}
+#zoom button{min-width:46px;min-height:44px;padding:0 6px;font-size:15px}
+#tabs{flex:none;display:flex;justify-content:center;padding-top:8px}
+#tabs button{min-height:44px;color:#bbb;white-space:nowrap}
+#zoom [aria-pressed=true],#tabs [aria-pressed=true]{color:#ffd34d;font-weight:700}
+#bar{flex:none;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;justify-items:center;padding:10px 12px 16px}
 button{font:inherit;color:#fff;background:none;border:0;min-width:64px;min-height:48px;padding:0 14px;border-radius:24px}
 button:focus-visible{outline:3px solid #6cb8ff;outline-offset:3px}
 #shot{grid-column:2;width:76px;height:76px;min-width:0;padding:0;border-radius:50%;background:#fff;border:5px solid #000;box-shadow:0 0 0 3px #fff}
@@ -42,7 +47,7 @@ button:focus-visible{outline:3px solid #6cb8ff;outline-offset:3px}
 #msg{margin:0;white-space:pre-line}#msg:empty{display:none}
 #pic{flex:1;min-height:0;max-width:100%;object-fit:contain}
 #review div{display:flex;gap:16px}
-@media(orientation:landscape){#app{flex-direction:row}#bar{grid-template:1fr auto 1fr/auto;padding:12px 18px}#shot{grid-column:1;grid-row:2}}
+@media(orientation:landscape){#app{flex-direction:row}#tabs{flex-direction:column;padding:0}#bar{grid-template:1fr auto 1fr/auto;padding:12px 18px}#shot{grid-column:1;grid-row:2}}
 </style>
 </head>
 <body>
@@ -50,7 +55,9 @@ button:focus-visible{outline:3px solid #6cb8ff;outline-offset:3px}
   <div id="stage"><div id="frame">
     <video id="v" playsinline muted autoplay></video>
     <div id="lay"><svg id="art" aria-hidden="true"></svg><div id="tip" role="status"><span id="say"></span><span id="why"></span></div></div>
+    <div id="zoom" hidden></div>
   </div></div>
+  <div id="tabs"><button data-m="auto" aria-pressed="true">자동</button><button data-m="person" aria-pressed="false">인물</button><button data-m="land" aria-pressed="false">풍경</button><button data-m="thing" aria-pressed="false">사물</button></div>
   <div id="bar">
     <button id="shot" aria-label="촬영"></button>
     <button id="flip">전환</button>
@@ -65,16 +72,70 @@ const $=id=>document.getElementById(id), v=$('v');
 const LIB='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0', MODEL='https://storage.googleapis.com/mediapipe-models/';
 const composer=new Composer();
 let facing='environment',stream=null,busy=false,blob=null,url='',tilt=null,pitch=null;
-let finder=null,poser=null,loading=null,failed=false,chosen=null;
+let finder=null,poser=null,loading=null,failed=false,chosen=null,mode='auto';
 
 /* ── 카메라 ── */
+const SIZE={width:{ideal:4032},height:{ideal:3024}};
+const get=video=>navigator.mediaDevices.getUserMedia({audio:false,video:{...video,...SIZE}});
+const range=s=>s.getVideoTracks()[0].getCapabilities?.().zoom;
+// 아이폰의 '트리플·듀얼 와이드' 카메라는 모든 렌즈를 묶은 것이라 줌에 따라 렌즈가 저절로 바뀐다
+let allLens=null;
+async function open(){
+  if(facing==='user') return get({facingMode:'user'});
+  if(allLens) try{ return await get({deviceId:{exact:allLens}}); }catch{ allLens=null; }
+  const s=await get({facingMode:'environment'});
+  if(range(s)?.min<1) return s;
+  const cams=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+  const id=[/triple|트리플/i,/dual wide|듀얼 와이드/i].map(k=>cams.find(d=>k.test(d.label))).find(Boolean)?.deviceId;
+  if(!id||id===s.getVideoTracks()[0].getSettings().deviceId) return s;
+  s.getTracks().forEach(t=>t.stop());
+  try{ const all=await get({deviceId:{exact:id}}); allLens=id; return all; }catch{ return get({facingMode:'environment'}); }
+}
+
+/* ── 줌 ── */
+let zoom=1,span=null,want=null,zooming=false;
+function setupZoom(){
+  const z=range(stream); span=z&&z.max>z.min?z:null; want=null; zoom=1;
+  $('zoom').hidden=!span; if(!span) return;
+  $('zoom').innerHTML=[.5,1,2,5].filter(k=>k>=span.min-.01&&k<=span.max).map(k=>`<button data-z="${k}"></button>`).join('');
+  setZoom(1);
+}
+function setZoom(z){
+  if(!span) return;
+  zoom=want=Math.max(span.min,Math.min(span.max,z)); showZoom(); push();
+}
+async function push(){ // 손가락이 빨라도 마지막 값만 카메라에 보낸다
+  if(zooming) return; zooming=true;
+  while(want!=null){ const z=want,t=stream?.getVideoTracks()[0]; want=null; try{ await t.applyConstraints({...SIZE,advanced:[{zoom:z}]}); }catch(e){ console.error(e); } }
+  zooming=false;
+}
+function showZoom(){
+  const all=[...$('zoom').children],on=all.filter(b=>+b.dataset.z<=zoom+.01).pop()??all[0];
+  for(const b of all){ const me=b===on; b.setAttribute('aria-pressed',me); b.textContent=me?`${+zoom.toFixed(1)}×`:b.dataset.z; }
+}
+let pinch=null,pinched=0;
+const gap=t=>Math.hypot(t[0].clientX-t[1].clientX,t[0].clientY-t[1].clientY);
+$('frame').addEventListener('touchstart',e=>{ if(e.touches.length===2) pinch={d:gap(e.touches),z:zoom}; },{passive:true});
+$('frame').addEventListener('touchmove',e=>{ if(pinch&&e.touches.length===2){ e.preventDefault(); pinched=Date.now(); setZoom(pinch.z*gap(e.touches)/pinch.d); } },{passive:false});
+for(const k of ['touchend','touchcancel']) $('frame').addEventListener(k,e=>{ if(e.touches.length<2) pinch=null; });
+document.addEventListener('gesturestart',e=>e.preventDefault());
+$('zoom').onclick=e=>{ e.stopPropagation(); const b=e.target.closest('button'); if(b) setZoom(+b.dataset.z); };
+
+/* ── 종류 고르기 ── */
+const KIND={person:'인물',group:'단체',food:'음식',animal:'동물',thing:'사물',spot:'사물',land:'풍경',lines:'길·건물'};
+$('tabs').onclick=e=>{
+  const b=e.target.closest('button'); if(!b) return;
+  mode=b.dataset.m; chosen=null; composer.reset();
+  for(const t of $('tabs').children) t.setAttribute('aria-pressed',t===b);
+  if(mode!=='auto') $('tabs').firstElementChild.textContent='자동';
+};
 async function camera(){
   if(busy) return; busy=true;
   try{
     stream?.getTracks().forEach(t=>t.stop());
-    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:facing,width:{ideal:4032},height:{ideal:3024}}});
+    stream=await open();
     v.srcObject=stream; v.classList.toggle('mirror',facing==='user');
-    await v.play(); fit(); composer.reset(); chosen=null; $('start').hidden=true;
+    await v.play(); setupZoom(); fit(); composer.reset(); chosen=null; $('start').hidden=true;
   }catch(e){
     $('msg').textContent=!navigator.mediaDevices?'Safari에서 링크를 열어 주세요.':e.name==='NotAllowedError'?'카메라 사용을 허용해 주세요.':'카메라를 열 수 없습니다.\n다시 눌러 주세요.';
     $('start').hidden=false;
@@ -158,7 +219,7 @@ function look(){
   }
   const x=upright(small,150/Math.min(v.videoWidth,v.videoHeight),r);
   const px=readPixels(x.getImageData(0,0,small.width,small.height),[...people,...objects.filter(o=>o.score>.4&&o.name!=='dining table')].map(o=>o.box));
-  return {r,people,objects,res:composer.judge({people,objects,px,roll:roll(),pitch,front:facing==='user',chosen:!!chosen})};
+  return {r,people,objects,res:composer.judge({people,objects,px,roll:roll(),pitch,front:facing==='user',chosen:!!chosen,mode,zoom,zoomMax:span?.max??1})};
 }
 
 /* ── 그리기 ── */
@@ -177,6 +238,8 @@ function draw({r,res}){
   if(res.to){ if(!res.ready) s+=L('path',res.from,res.to); s+=`<circle class="goal" cx="${X(res.to.x)}" cy="${Y(res.to.y)}" r="15"/><circle class="dot" cx="${X(res.from.x)}" cy="${Y(res.from.y)}" r="6"/>`; }
   $('art').setAttribute('viewBox',`0 0 ${w} ${h}`); $('art').innerHTML=s;
   document.body.classList.toggle('ok',res.ready);
+  const seen=mode==='auto'&&KIND[res.seen]?'자동 · '+KIND[res.seen]:'자동',auto=$('tabs').firstElementChild;
+  if(auto.textContent!==seen) auto.textContent=seen;
   const say=res.say,why=failed?'인터넷이 없어 인물은 알아보지 못해요':finder?res.why:'인물 인식을 준비하고 있어요';
   if($('say').textContent!==say) $('say').textContent=say;
   if($('why').textContent!==why) $('why').textContent=why;
@@ -216,6 +279,7 @@ $('go').onclick=async()=>{
 };
 // 화면을 누르면 그 자리의 인물·사물을 주인공으로 삼는다. 빈 곳을 누르면 풀린다
 $('frame').onclick=e=>{
+  if(Date.now()-pinched<400) return;
   const b=$('frame').getBoundingClientRect(),r=turn(); let x=(e.clientX-b.left)/b.width,y=(e.clientY-b.top)/b.height;
   if(r===90) [x,y]=[1-y,x]; else if(r===270) [x,y]=[y,1-x];
   if(facing==='user') x=1-x;
